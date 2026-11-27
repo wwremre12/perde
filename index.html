@@ -209,6 +209,8 @@ details.manual-host[open] summary{margin-bottom:12px}
 .hall-top{top:0;display:flex;align-items:center;gap:12px;padding:calc(10px + env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 26px max(14px, env(safe-area-inset-left, 0px));background:linear-gradient(rgba(0,0,0,.7), transparent);font:500 12px var(--mono);color:rgba(242,237,227,.8);letter-spacing:.06em}
 .hall-top .mark{font-size:20px}
 .hall-top .mark{flex:none}
+.hall-top .ver{flex:none;white-space:nowrap;font-size:10px;opacity:.6}
+.tag.ver{opacity:.6}
 #hallInfo{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hostmic{flex:none;white-space:nowrap;display:inline-flex;align-items:center;gap:5px;font:600 11px var(--mono);padding:3px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.2)}
 .hostmic svg{width:13px;height:13px}
@@ -286,6 +288,7 @@ details.manual-host[open] summary{margin-bottom:12px}
   <header class="top">
     <a class="mark" href="#" data-home>PERDE</a>
     <span class="tag">iki kişilik sinema</span>
+    <span class="tag ver"></span>
   </header>
 
   <section class="intro">
@@ -365,6 +368,7 @@ details.manual-host[open] summary{margin-bottom:12px}
   <header class="top">
     <a class="mark" href="#" data-home>PERDE</a>
     <span class="tag">makine dairesi · paylaşan</span>
+    <span class="tag ver"></span>
   </header>
 
   <div class="booth">
@@ -526,6 +530,7 @@ details.manual-host[open] summary{margin-bottom:12px}
     <div class="hall-top" id="hallTop">
       <span class="mark">PERDE</span>
       <span id="hallInfo"></span>
+      <span class="ver"></span>
       <span class="hostmic" id="hostMic" hidden></span>
       <span class="weak" id="weak" hidden>Bağlantı zayıf</span>
     </div>
@@ -719,6 +724,20 @@ function mungeSdp(sdp, {codec, kbps} = {}){
 }
 
 /* ---------- gönderici / alıcı ince ayarı ---------- */
+const VERSION = '28.11-3'; /*PERDE_VERSION:28.11-3*/
+document.querySelectorAll('.ver').forEach(n => { n.textContent = 'sürüm ' + VERSION; });
+/* yayındaki sürüm daha yeniyse (tarayıcı eski kopyayı tutuyorsa) giriş ekranında bir kez yenile */
+(async () => {
+  try {
+    if (!/^https?:$/.test(location.protocol)) return;
+    const r = await fetch(location.pathname + '?v=' + Date.now(), {cache:'no-store'});
+    const m = /PERDE_VERSION:([\w.-]+)\*\//.exec(await r.text());
+    if (!m || m[1] === VERSION) return;
+    let done = null; try { done = sessionStorage.getItem('perde.upd'); } catch {}
+    if (role === null && done !== m[1]){ try { sessionStorage.setItem('perde.upd', m[1]); } catch { return; } location.reload(); }
+    else document.querySelectorAll('.ver').forEach(n => { n.textContent = 'sürüm ' + VERSION + ' · yenisi var, sayfayı yenile'; });
+  } catch {}
+})();
 /* Tarayıcı elle düzenlenmiş SDP'yi reddedebilir (Chrome bunu adım adım yasaklıyor).
    Açılışta kendi kendine dener; reddedilen düzenlemeyi bırakır. none = hiç dokunma. */
 const MUNGE_MODES = ['full', 'codec', 'opus', 'none'];
@@ -1259,6 +1278,8 @@ function onHostData(v, d){
     if (name !== v.name){ v.name = name; renderViewers(); }
     hostChat.add({name, text});
     H.viewers.forEach(o => { if (o !== v) sendTo(o.conn, {t:'chat', name, text}); });
+  } else if (d.t === 'err'){
+    v.err = String(d.msg || '').slice(0, 160) + ' [misafir sürüm ' + String(d.ver || '?').slice(0, 12) + ', ' + String(d.munge || '').slice(0, 8) + ']'; renderViewers();
   } else if (d.t === 'recall'){
     const now = Date.now();
     if (H.stream && !v.manual && (!v.lastRecall || now - v.lastRecall > 4000)){ v.lastRecall = now; callViewer(v); }
@@ -1346,6 +1367,10 @@ function renderViewers(){
       else if (v.st.limit === 'cpu') adv = 'Bilgisayarın kodlamaya yetişemiyor. H.264 seç ya da kaliteyi düşür.';
     }
     if (H.stream && !v.manual && !(v.st && v.st.w) && v.callAt && Date.now() - v.callAt > 20000) adv = 'Görüntü ona ulaşmıyor. Ağ engeli olabilir; ikiniz de "Bağlantıyı test et"i yapın.' + (LAST_RTC_ERR ? ' Ayrıntı: ' + LAST_RTC_ERR : '');
+    if (H.stream && !v.manual && !(v.st && v.st.w) && v.callAt && Date.now() - v.callAt > 8000){
+      const pc = v.call && v.call.peerConnection;
+      adv = 'Görüntü ona henüz ulaşmadı.' + (pc ? ' Durum: ' + pc.signalingState + '/' + pc.iceConnectionState + '.' : '') + (v.err ? ' Misafir: ' + v.err : '') + (LAST_RTC_ERR ? ' Ayrıntı: ' + LAST_RTC_ERR : '');
+    }
     setTxt(r.va, adv); r.va.hidden = !adv;
   }
 }
@@ -1748,7 +1773,8 @@ function enterHall(code, opts = {}){
     console.warn('peer', err.type, err);
     if (V.peer === peer && err.type === 'webrtc'){
       LAST_RTC_ERR = String(err && err.message || err).slice(0, 140);
-      if (V.joined && V.hostLive && !V.stream && mungeDown()){ V.lastRecall = 0; setTimeout(() => { if (role === 'viewer' && !V.stream) requestRecall(); }, 800); }
+      sendTo(V.conn, {t:'err', msg: LAST_RTC_ERR, munge: MUNGE, ver: VERSION});
+      if (V.joined && V.hostLive && !hasFrames() && mungeDown()){ V.lastRecall = 0; setTimeout(() => { if (role === 'viewer' && !hasFrames()) requestRecall(); }, 800); }
     }
     if (V.peer !== peer || V.joined) return;
     if (err.type === 'peer-unavailable'){
@@ -1797,6 +1823,19 @@ function connectToHost(){
   conn.on('close', () => { if (V.conn !== conn) return; if (V.joined) hostGone(); else failed('baglanti-kapandi'); });
 }
 /* ev sahibi yayındayken görüntü gelmezse: yeniden iste, sonra sebebini söyle */
+function hasFrames(){ const v = $('#screen'); return !!(v && v.srcObject && v.videoWidth > 0); }
+/* yayın "geldi" ama kare akmıyorsa (siyah ekran): daha sade ayarla yeniden iste, sonra sebebini söyle */
+function watchFrames(){
+  clearTimeout(V.frameTimer);
+  V.frameTimer = setTimeout(() => {
+    if (role !== 'viewer' || !V.hostLive || !V.stream || hasFrames()) return;
+    V.frameTries = (V.frameTries || 0) + 1;
+    const pc = V.pc, st = pc ? pc.signalingState + '/' + pc.iceConnectionState : 'yok';
+    sendTo(V.conn, {t:'err', msg: 'kare yok (' + st + ') ' + LAST_RTC_ERR, munge: MUNGE, ver: VERSION});
+    if (V.frameTries <= 3){ mungeDown(); V.lastRecall = 0; requestRecall(); watchFrames(); }
+    else curtain('Görüntü gelmiyor', V.hostName + ' yayında ama görüntü akmıyor. İkiniz de sayfayı yenileyip yeniden deneyin; olmazsa "Bağlantıyı test et"i yapın.', true, true, 'kare-yok ' + st + (LAST_RTC_ERR ? ' · ' + LAST_RTC_ERR : '') + ' · sürüm ' + VERSION);
+  }, 8000);
+}
 function watchMedia(){
   clearTimeout(V.mediaTimer);
   if (V.manual || !V.hostLive || V.stream) return;
@@ -1835,6 +1874,7 @@ function requestRecall(){
 }
 function attachScreen(st){
   clearTimeout(V.mediaTimer); V.mediaTries = 0;
+  watchFrames();
   const vid = $('#screen');
   V.stream = st;
   if (vid.srcObject !== st) vid.srcObject = st;
@@ -1878,7 +1918,7 @@ function onViewerData(d){
     if (!d.live) curtain('Salondasın', V.hostName + ' paylaşımı başlattığında film burada açılır.');
     else if (V.manual && V.stream) attachScreen(V.stream);
   } else if (d.t === 'live'){
-    V.hostLive = !!d.live; V.mediaTries = 0; watchMedia();
+    V.hostLive = !!d.live; V.mediaTries = 0; V.frameTries = 0; clearTimeout(V.frameTimer); watchMedia();
     if (!d.live){ $('#screen').srcObject = null; if (!V.manual) V.stream = null; curtain('Ara', V.hostName + ' paylaşımı durdurdu. Yeniden başlattığında görüntü kendiliğinden gelir.'); }
     else if (V.manual && V.stream) attachScreen(V.stream);
   } else if (d.t === 'chat'){
@@ -1943,7 +1983,7 @@ function leaveHall(){
   Object.assign(V, {conn:null, call:null, stream:null, pc:null, voiceIn:null, voiceOut:null, joined:false, manual:false, mod:{muted:false, deaf:false}, micWant:true, group:null});
   stopVoice('host');
   $('#screen').srcObject = null;
-  clearInterval(V.timer); clearInterval(V.cornerT); clearTimeout(V.joinTimer); clearTimeout(V.foundTimer); clearTimeout(V.mediaTimer);
+  clearInterval(V.timer); clearInterval(V.cornerT); clearTimeout(V.joinTimer); clearTimeout(V.foundTimer); clearTimeout(V.mediaTimer); clearTimeout(V.frameTimer);
   if (V.wake){ try { V.wake.release(); } catch {} V.wake = null; }
   exitFs();
   role = null;
