@@ -719,6 +719,43 @@ function mungeSdp(sdp, {codec, kbps} = {}){
 }
 
 /* ---------- gönderici / alıcı ince ayarı ---------- */
+/* Tarayıcı elle düzenlenmiş SDP'yi reddedebilir (Chrome bunu adım adım yasaklıyor).
+   Açılışta kendi kendine dener; reddedilen düzenlemeyi bırakır. none = hiç dokunma. */
+const MUNGE_MODES = ['full', 'codec', 'opus', 'none'];
+let MUNGE = 'full', LAST_RTC_ERR = '';
+function safeSdp(sdp, o = {}){
+  try {
+    if (MUNGE === 'none') return sdp;
+    if (MUNGE === 'opus') return mungeSdp(sdp, {});
+    if (MUNGE === 'codec') return mungeSdp(sdp, {codec: o.codec});
+    return mungeSdp(sdp, o);
+  } catch (e){ console.warn('munge', e); return sdp; }
+}
+function mungeDown(){ const i = MUNGE_MODES.indexOf(MUNGE); if (i < MUNGE_MODES.length - 1){ MUNGE = MUNGE_MODES[i + 1]; return true; } return false; }
+async function mungeCheck(){
+  if (typeof RTCPeerConnection !== 'function') return;
+  for (const mode of MUNGE_MODES){
+    MUNGE = mode;
+    if (mode === 'none') break;
+    let a, b;
+    try {
+      a = new RTCPeerConnection(); b = new RTCPeerConnection();
+      a.addTransceiver('video', {direction:'sendonly'}); a.addTransceiver('audio', {direction:'sendonly'});
+      const o = {codec: store.get('codec', 'H264'), kbps: 5000};
+      const off = await a.createOffer();
+      await a.setLocalDescription({type:'offer', sdp: safeSdp(off.sdp, o)});
+      await b.setRemoteDescription(a.localDescription);
+      const ans = await b.createAnswer();
+      await b.setLocalDescription({type:'answer', sdp: safeSdp(ans.sdp, o)});
+      await a.setRemoteDescription(b.localDescription);
+      a.close(); b.close();
+      break;
+    } catch (e){ console.warn('SDP düzenlemesi reddedildi:', mode, e && e.message); try { a && a.close(); b && b.close(); } catch {} }
+  }
+}
+const MUNGE_READY = mungeCheck().catch(() => { MUNGE = 'none'; });
+function wantCodec(pc){ const c = pc && pc.__codec; return c || null; }
+
 async function tunePc(pc, q){
   if (!pc) return;
   for (const s of pc.getSenders()){
@@ -734,6 +771,13 @@ async function tunePc(pc, q){
     e.priority = 'high'; e.networkPriority = 'high';
     try { await s.setParameters(p); }
     catch (err){ try { delete p.degradationPreference; await s.setParameters(p); } catch (e2){ console.warn('setParameters', e2); } }
+    if (t.kind === 'video' && wantCodec(pc) && (MUNGE === 'opus' || MUNGE === 'none')){
+      try {
+        const p2 = s.getParameters();
+        const c = (p2.codecs || []).find(x => x.mimeType && x.mimeType.toLowerCase() === 'video/' + wantCodec(pc).toLowerCase());
+        if (c && p2.encodings && p2.encodings[0]){ p2.encodings[0].codec = c; await s.setParameters(p2); }
+      } catch (e3){ console.warn('codec', e3); }
+    }
   }
 }
 function tuneReceivers(pc, ms){
@@ -1087,6 +1131,15 @@ function openRoom(){
     console.warn('peer', err.type, err);
     if (H.peer !== peer) return;
     if (err.type === 'peer-unavailable') return;
+    if (err.type === 'webrtc'){
+      LAST_RTC_ERR = String(err && err.message || err).slice(0, 140);
+      /* görüntü kurulamadıysa: SDP'ye daha az dokunarak yeniden ara */
+      const stuck = [...H.viewers.values()].filter(v => !v.manual && H.stream && !(v.st && v.st.w));
+      if (stuck.length && mungeDown() && !H.remunge){
+        H.remunge = setTimeout(() => { H.remunge = null; H.viewers.forEach(v => { if (!v.manual && H.stream && !(v.st && v.st.w)) callViewer(v); }); }, 800);
+      }
+      return;
+    }
     if (err.type === 'unavailable-id'){ peer.destroy(); H.code = makeCode(); openRoom(); return; }
     if (!H.opened && ['network','server-error','socket-error','socket-closed'].includes(err.type)){
       setStatus(status, 'bad', 'Kod sunucusuna ulaşılamıyor. Yeniden deneniyor; olmazsa sağdaki "Sunucusuz davet" ile bağlanın.');
@@ -1125,10 +1178,11 @@ function callViewer(v){
   if (v.manual) return;
   if (v.call){ const old = v.call; v.call = null; try { old.close(); } catch {} }
   const q = QUALITY[H.q];
-  const call = H.peer.call(v.id, H.stream, {metadata:{kind:'screen', codec:H.codec, kbps:q.kbps}, sdpTransform: s => mungeSdp(s, {codec:H.codec, kbps:q.kbps})});
+  const call = H.peer.call(v.id, H.stream, {metadata:{kind:'screen', codec:H.codec, kbps:q.kbps}, sdpTransform: s => safeSdp(s, {codec:H.codec, kbps:q.kbps})});
   v.call = call; v.prev = null; v.st = null; v.callAt = Date.now();
   const pc = call.peerConnection;
   if (pc){
+    pc.__codec = H.codec;
     pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'connected') tunePc(pc, QUALITY[H.q]); });
     setTimeout(() => tunePc(pc, QUALITY[H.q]), 3000);
   }
@@ -1291,7 +1345,7 @@ function renderViewers(){
       if (v.st.limit === 'bandwidth') adv = 'Yükleme hızın yetmiyor, kalite kendiliğinden düşürülüyor. Takılma olursa daha düşük kalite seç.';
       else if (v.st.limit === 'cpu') adv = 'Bilgisayarın kodlamaya yetişemiyor. H.264 seç ya da kaliteyi düşür.';
     }
-    if (H.stream && !v.manual && !(v.st && v.st.w) && v.callAt && Date.now() - v.callAt > 20000) adv = 'Görüntü ona ulaşmıyor. Ağ engeli olabilir; ikiniz de "Bağlantıyı test et"i yapın.';
+    if (H.stream && !v.manual && !(v.st && v.st.w) && v.callAt && Date.now() - v.callAt > 20000) adv = 'Görüntü ona ulaşmıyor. Ağ engeli olabilir; ikiniz de "Bağlantıyı test et"i yapın.' + (LAST_RTC_ERR ? ' Ayrıntı: ' + LAST_RTC_ERR : '');
     setTxt(r.va, adv); r.va.hidden = !adv;
   }
 }
@@ -1528,7 +1582,8 @@ async function manualMakeInvite(){
     const atx = pc.addTransceiver(at || 'audio', {direction:'sendonly', streams:[ms]});
     const q = QUALITY[H.q];
     const offer = await pc.createOffer();
-    await pc.setLocalDescription({type:'offer', sdp: mungeSdp(offer.sdp, {codec:H.codec, kbps:q.kbps})});
+    await MUNGE_READY;
+    await pc.setLocalDescription({type:'offer', sdp: safeSdp(offer.sdp, {codec:H.codec, kbps:q.kbps})});
     await iceDone(pc);
     const code = await pack({v:1, k:'offer', sdp: pc.localDescription.sdp, codec:H.codec, kbps:q.kbps, name: myName() || 'Ev sahibi'});
     H.pending = {pc, dc, vtx, atx};
@@ -1691,6 +1746,10 @@ function enterHall(code, opts = {}){
   peer.on('disconnected', () => { if (!peer.destroyed && V.peer === peer) setTimeout(() => { if (!peer.destroyed && peer.disconnected) peer.reconnect(); }, 2000); });
   peer.on('error', err => {
     console.warn('peer', err.type, err);
+    if (V.peer === peer && err.type === 'webrtc'){
+      LAST_RTC_ERR = String(err && err.message || err).slice(0, 140);
+      if (V.joined && V.hostLive && !V.stream && mungeDown()){ V.lastRecall = 0; setTimeout(() => { if (role === 'viewer' && !V.stream) requestRecall(); }, 800); }
+    }
     if (V.peer !== peer || V.joined) return;
     if (err.type === 'peer-unavailable'){
       clearTimeout(V.foundTimer); clearTimeout(V.joinTimer); V.found = false;
@@ -1746,13 +1805,13 @@ function watchMedia(){
     V.mediaTries = (V.mediaTries || 0) + 1;
     V.lastRecall = 0; requestRecall();
     if (V.mediaTries < 3){ curtain('Görüntü bekleniyor', V.hostName + ' yayında ama görüntü henüz ulaşmadı. Yeniden deneniyor…'); watchMedia(); }
-    else curtain('Görüntü gelmiyor', V.hostName + ' yayında ama görüntü bağlantısı kurulamadı. VPN, antivirüs ya da ağ engeli olabilir; ikiniz de "Bağlantıyı test et"i yapın. Biriniz hotspot ile denerse çoğu zaman düzelir.', true, true, 'goruntu-gelmedi');
+    else curtain('Görüntü gelmiyor', V.hostName + ' yayında ama görüntü bağlantısı kurulamadı. VPN, antivirüs ya da ağ engeli olabilir; ikiniz de "Bağlantıyı test et"i yapın. Biriniz hotspot ile denerse çoğu zaman düzelir.', true, true, 'goruntu-gelmedi' + (LAST_RTC_ERR ? ' · ' + LAST_RTC_ERR : ''));
   }, 15000);
 }
 function onViewerCall(call){
   const md = call.metadata || {};
   if (md.kind === 'screen'){
-    call.answer(undefined, {sdpTransform: s => mungeSdp(s, {codec: md.codec, kbps: md.kbps})});
+    call.answer(undefined, {sdpTransform: s => safeSdp(s, {codec: md.codec, kbps: md.kbps})});
     const old = V.call; V.call = call; V.pc = call.peerConnection; V.prev = null;
     if (old && old !== call) try { old.close(); } catch {}
     call.on('stream', st => { if (V.call === call) attachScreen(st); });
@@ -1951,7 +2010,8 @@ async function manualJoin(){
   try {
     await pc.setRemoteDescription({type:'offer', sdp: obj.sdp});
     const ans = await pc.createAnswer();
-    await pc.setLocalDescription({type:'answer', sdp: mungeSdp(ans.sdp, {codec: obj.codec, kbps: obj.kbps})});
+    await MUNGE_READY;
+    await pc.setLocalDescription({type:'answer', sdp: safeSdp(ans.sdp, {codec: obj.codec, kbps: obj.kbps})});
     await iceDone(pc);
     $('#mjAnswer').value = await pack({v:1, k:'answer', sdp: pc.localDescription.sdp, name: myName() || 'Misafir'});
     $('#mjOut').hidden = false;
@@ -2193,7 +2253,7 @@ if (hashCode.length === 6 && [...hashCode].every(ch => ALPHA.includes(ch))){
 }
 
 applyVoice(); syncMicUi();
-window.Perde = {H, V, mungeSdp, switchMic, VOICE, inviteLink, ROWS};
+window.Perde = {get MUNGE(){ return MUNGE; }, MUNGE_READY, H, V, mungeSdp, switchMic, VOICE, inviteLink, ROWS};
 })();
 </script>
 </body>
